@@ -136,3 +136,80 @@ public sealed class EfShardMapStoreTests : ShardMapStoreContractTests
         base.Dispose();
     }
 }
+
+public sealed class EfShardMapStoreBootstrapTests : IDisposable
+{
+    private readonly string _dir = ShardEnvironment.NewDirectory();
+
+    [Fact]
+    public async Task CatalogIsCreatedInsideDatabaseThatAlreadyHasTables()
+    {
+        var connection = ShardEnvironment.FileConnection(_dir, "catalog");
+        await using (var existing = new SqliteConnection(connection))
+        {
+            await existing.OpenAsync();
+            await using var command = existing.CreateCommand();
+            command.CommandText = "CREATE TABLE unrelated (id INTEGER PRIMARY KEY); INSERT INTO unrelated VALUES (1);";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        using var store = new EfShardMapStore(connection, (b, cs) => b.UseSqlite(cs));
+        var map = await store.GetMapAsync();
+        Assert.Equal(0, map.Version);
+        Assert.Empty(map.Shards);
+
+        await store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+
+        await using var check = new SqliteConnection(connection);
+        await check.OpenAsync();
+        await using var count = check.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM unrelated";
+        Assert.Equal(1L, await count.ExecuteScalarAsync());
+    }
+
+    [Fact]
+    public async Task TwoStoresBootstrappingConcurrentlyBothSucceed()
+    {
+        var connection = ShardEnvironment.FileConnection(_dir, "catalog") + ";Default Timeout=30";
+        var stores = Enumerable.Range(0, 8).Select(_ => new EfShardMapStore(connection, (b, cs) => b.UseSqlite(cs))).ToList();
+        try
+        {
+            var maps = await Task.WhenAll(stores.Select(s => s.GetMapAsync()));
+            Assert.All(maps, map => Assert.Equal(0, map.Version));
+        }
+        finally
+        {
+            stores.ForEach(s => s.Dispose());
+        }
+    }
+
+    [Fact]
+    public async Task EnsureCreatedIsIdempotent()
+    {
+        var connection = ShardEnvironment.FileConnection(_dir, "catalog");
+        using var first = new EfShardMapStore(connection, (b, cs) => b.UseSqlite(cs));
+        await first.EnsureCreatedAsync();
+        await first.EnsureCreatedAsync();
+        await first.EnsureCreatedAsync();
+        using var second = new EfShardMapStore(connection, (b, cs) => b.UseSqlite(cs));
+        await second.EnsureCreatedAsync();
+
+        await using var check = new SqliteConnection(connection);
+        await check.OpenAsync();
+        await using var count = check.CreateCommand();
+        count.CommandText = "SELECT COUNT(*) FROM shard_map_version";
+        Assert.Equal(1L, await count.ExecuteScalarAsync());
+    }
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        try
+        {
+            Directory.Delete(_dir, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+}

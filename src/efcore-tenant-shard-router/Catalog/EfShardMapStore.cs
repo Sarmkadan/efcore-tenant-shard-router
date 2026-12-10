@@ -1,5 +1,7 @@
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace EfCoreTenantShardRouter.Catalog;
 
@@ -67,18 +69,81 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
             }
 
             await using var db = new ShardCatalogDbContext(_options);
-            await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
-            if (!await db.Versions.AnyAsync(cancellationToken).ConfigureAwait(false))
-            {
-                db.Versions.Add(new CatalogVersionRecord { Id = 1, Version = 0 });
-                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            }
+            await CreateCatalogAsync(db, cancellationToken).ConfigureAwait(false);
+            await SeedVersionAsync(db, cancellationToken).ConfigureAwait(false);
 
             _initialized = true;
         }
         finally
         {
             _initGate.Release();
+        }
+    }
+
+    private static async Task CreateCatalogAsync(ShardCatalogDbContext db, CancellationToken ct)
+    {
+        // EnsureCreated only creates tables in a database with no tables at all, so it cannot bootstrap a catalog
+        // placed inside an existing admin or identity database. Create the database and the tables separately.
+        var creator = db.GetService<IRelationalDatabaseCreator>();
+        if (!await creator.ExistsAsync(ct).ConfigureAwait(false))
+        {
+            await creator.CreateAsync(ct).ConfigureAwait(false);
+        }
+
+        if (await CatalogTablesExistAsync(db, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        try
+        {
+            await creator.CreateTablesAsync(ct).ConfigureAwait(false);
+        }
+        catch (DbException)
+        {
+            // Another instance may have created the tables concurrently; accept that if the catalog is now complete.
+            if (!await CatalogTablesExistAsync(db, ct).ConfigureAwait(false))
+            {
+                throw;
+            }
+        }
+    }
+
+    private static async Task SeedVersionAsync(ShardCatalogDbContext db, CancellationToken ct)
+    {
+        if (await db.Versions.AnyAsync(ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        db.Versions.Add(new CatalogVersionRecord { Id = 1, Version = 0 });
+        try
+        {
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+        catch (DbUpdateException)
+        {
+            // Another instance seeded the row first; the primary key conflict is expected in that case.
+            db.ChangeTracker.Clear();
+            if (!await db.Versions.AnyAsync(ct).ConfigureAwait(false))
+            {
+                throw;
+            }
+        }
+    }
+
+    private static async Task<bool> CatalogTablesExistAsync(ShardCatalogDbContext db, CancellationToken ct)
+    {
+        try
+        {
+            _ = await db.Versions.AnyAsync(ct).ConfigureAwait(false);
+            _ = await db.Shards.AnyAsync(ct).ConfigureAwait(false);
+            _ = await db.Tenants.AnyAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (DbException)
+        {
+            return false;
         }
     }
 
