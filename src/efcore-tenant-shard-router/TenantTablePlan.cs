@@ -81,14 +81,38 @@ internal static class TenantTablePlan
 
     private static TenantTable Describe(ITable table, IColumn tenantColumn, ISqlGenerationHelper sql)
     {
-        var columns = table.Columns.OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
-        var orderColumns = table.PrimaryKey?.Columns.Select(c => c.Name).ToList() ?? columns.Select(c => c.Name).ToList();
+        EnsureNotComputed(table, tenantColumn, "shard key");
+        var allColumns = table.Columns.OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
+        var orderColumns = table.PrimaryKey?.Columns.ToList() ?? allColumns;
+        foreach (var column in orderColumns)
+        {
+            EnsureNotComputed(table, column, "primary-key or ordering");
+        }
+
+        // Computed columns are recomputed by the target, so they are neither read nor inserted.
+        var copied = allColumns.Where(c => c.ComputedColumnSql is null).ToList();
+        if (copied.Count == 0)
+        {
+            throw new TenantMoveException(
+                $"Table '{Display(table)}' has no columns besides computed ones, so there is nothing to copy for a tenant move.");
+        }
+
         return new TenantTable(
             Display(table),
             sql.DelimitIdentifier(table.Name, table.Schema),
-            columns.Select(c => sql.DelimitIdentifier(c.Name)).ToList(),
+            copied.Select(c => sql.DelimitIdentifier(c.Name)).ToList(),
             sql.DelimitIdentifier(tenantColumn.Name),
-            orderColumns.Select(c => sql.DelimitIdentifier(c)).ToList());
+            orderColumns.Select(c => sql.DelimitIdentifier(c.Name)).ToList());
+    }
+
+    private static void EnsureNotComputed(ITable table, IColumn column, string role)
+    {
+        if (column.ComputedColumnSql is not null)
+        {
+            throw new TenantMoveException(
+                $"Table '{Display(table)}' cannot be moved: computed column '{column.Name}' is its {role} column, " +
+                "so its rows cannot be copied deterministically.");
+        }
     }
 
     private static string Display(ITable table) => table.Schema is null ? table.Name : table.Schema + "." + table.Name;
