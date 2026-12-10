@@ -32,7 +32,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(sp => new TenantMoveJob<TContext>(
             sp.GetRequiredService<ShardedDbContextFactory<TContext>>(),
             sp.GetRequiredService<ShardKeyDescriptor>(),
-            options.MoveBatchSize));
+            options.MoveBatchSize)
+        {
+            DrainTimeout = options.MoveDrainTimeout,
+        });
         services.AddSingleton(sp => new FanOutQuery<TContext>(
             sp.GetRequiredService<ShardedDbContextFactory<TContext>>(),
             options.FanOutParallelism));

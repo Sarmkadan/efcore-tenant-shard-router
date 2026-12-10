@@ -34,6 +34,8 @@ public sealed class ShardedDbContextFactory<TContext>
 
     public IShardMapStore Store => _store;
 
+    internal ReadOnlyTenantInterceptor Interceptor => _interceptor;
+
     /// <summary>Gets the number of shards for which a pooled factory has been built.</summary>
     public int CachedShardCount => _factories.Count;
 

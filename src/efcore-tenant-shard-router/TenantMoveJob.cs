@@ -46,6 +46,8 @@ public sealed class TenantMoveJob<TContext>
     private readonly int _batchSize;
     private readonly ConcurrentDictionary<string, byte> _inFlight = new(StringComparer.Ordinal);
 
+    internal TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
     public TenantMoveJob(ShardedDbContextFactory<TContext> factory, ShardKeyDescriptor shardKey, int batchSize = 500)
     {
         _factory = factory ?? throw new ArgumentNullException(nameof(factory));
@@ -121,6 +123,12 @@ public sealed class TenantMoveJob<TContext>
         var copiedAnything = false;
         try
         {
+            if (!await _factory.Interceptor.WaitForDrainAsync(tenantId, DrainTimeout, ct).ConfigureAwait(false))
+            {
+                throw new TenantMoveException(
+                    $"Tenant '{tenantId}' still has in-flight saves after {DrainTimeout}; the move was rolled back.");
+            }
+
             var expected = new Dictionary<TenantTable, long>();
             long total = 0;
             foreach (var table in tables)

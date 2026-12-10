@@ -1,6 +1,8 @@
+using System.Data.Common;
 using EfCoreTenantShardRouter.Catalog;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace EfCoreTenantShardRouter.Tests;
 
@@ -253,6 +255,121 @@ public sealed class TenantMoveJobTests
         {
             SqliteConnection.ClearAllPools();
             Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task MoveWaitsForInFlightSaveAndCopiesItsRow()
+    {
+        var gate = new GatedInsertInterceptor();
+        using var env = await ShardEnvironment.CreateAsync(extra: o =>
+        {
+            o.ConfigureContext(b => b.AddInterceptors(gate));
+        });
+        await env.SeedTenantAsync("acme", "shard1", customers: 1, ordersPerCustomer: 0, linesPerOrder: 0);
+
+        await using var db = await env.Factory.CreateForTenantAsync("acme");
+        db.Customers.Add(new Customer { TenantId = "acme", Name = "in-flight" });
+        gate.Arm();
+        var save = db.SaveChangesAsync();
+        await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var move = env.Mover.MoveAsync("acme", "shard2");
+        await WaitUntilFencedAsync(env, "acme");
+        Assert.False(move.IsCompleted);
+
+        gate.Release();
+        Assert.Equal(1, await save);
+        var result = await move;
+
+        Assert.Equal(2, result.TotalRows);
+        Assert.Equal(0, await env.CountRowsAsync("shard1", "acme"));
+        Assert.Equal(2, await env.CountRowsAsync("shard2", "acme"));
+        await using var target = await env.Factory.CreateForShardAsync("shard2");
+        Assert.True(await target.Customers.AnyAsync(c => c.Name == "in-flight"));
+        Assert.False((await env.Store.GetMapAsync()).IsTenantReadOnly("acme"));
+    }
+
+    [Fact]
+    public async Task MoveTimesOutWhileSaveIsInFlightAndRollsBackFence()
+    {
+        var gate = new GatedInsertInterceptor();
+        using var env = await ShardEnvironment.CreateAsync(extra: o =>
+        {
+            o.MoveDrainTimeout = TimeSpan.FromMilliseconds(50);
+            o.ConfigureContext(b => b.AddInterceptors(gate));
+        });
+        await env.SeedTenantAsync("acme", "shard1", customers: 1, ordersPerCustomer: 0, linesPerOrder: 0);
+
+        await using var db = await env.Factory.CreateForTenantAsync("acme");
+        db.Customers.Add(new Customer { TenantId = "acme", Name = "in-flight" });
+        gate.Arm();
+        var save = db.SaveChangesAsync();
+        await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await Assert.ThrowsAsync<TenantMoveException>(() => env.Mover.MoveAsync("acme", "shard2"));
+
+        var map = await env.Store.GetMapAsync();
+        Assert.Equal("shard1", map.GetShardForTenant("acme").Name);
+        Assert.False(map.IsTenantReadOnly("acme"));
+        Assert.Equal(0, await env.CountRowsAsync("shard2", "acme"));
+
+        gate.Release();
+        Assert.Equal(1, await save);
+        Assert.Equal(2, await env.CountRowsAsync("shard1", "acme"));
+    }
+
+    private static async Task WaitUntilFencedAsync(ShardEnvironment env, string tenantId)
+    {
+        for (var attempt = 0; attempt < 10_000; attempt++)
+        {
+            if ((await env.Store.GetMapAsync()).IsTenantReadOnly(tenantId))
+            {
+                return;
+            }
+
+            await Task.Delay(1);
+        }
+
+        Assert.Fail($"Tenant '{tenantId}' was never fenced.");
+    }
+
+    /// <summary>Holds the next command of a SaveChanges call (its INSERT, executed as a non-query or reader) until released.</summary>
+    private sealed class GatedInsertInterceptor : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _armed;
+
+        public Task Entered => _entered.Task;
+
+        public void Arm() => Interlocked.Exchange(ref _armed, 1);
+
+        public void Release() => _release.TrySetResult();
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default) =>
+            BlockIfArmedAsync(result, cancellationToken);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default) =>
+            BlockIfArmedAsync(result, cancellationToken);
+
+        private async ValueTask<InterceptionResult<T>> BlockIfArmedAsync<T>(InterceptionResult<T> result, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Exchange(ref _armed, 0) == 1)
+            {
+                _entered.TrySetResult();
+                await _release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return result;
         }
     }
 

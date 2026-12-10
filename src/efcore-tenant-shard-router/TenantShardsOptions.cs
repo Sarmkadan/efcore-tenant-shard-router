@@ -27,6 +27,12 @@ public sealed class TenantShardsOptions
     /// <summary>Gets or sets the number of rows copied per batch during tenant moves.</summary>
     public int MoveBatchSize { get; set; } = 500;
 
+    /// <summary>
+    /// Gets or sets how long a tenant move waits, after fencing the tenant, for in-flight <c>SaveChanges</c> calls to finish.
+    /// A move that times out rolls back, lifts the fence and throws <see cref="TenantMoveException"/>. Must be positive.
+    /// </summary>
+    public TimeSpan MoveDrainTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>Stores the shard map in a catalog database reached through the configured provider.</summary>
     public TenantShardsOptions Catalog(string connectionString)
     {
@@ -85,6 +91,11 @@ public sealed class TenantShardsOptions
         if (FanOutParallelism < 1 || PoolSizePerShard < 1 || MoveBatchSize < 1)
         {
             throw new InvalidOperationException("FanOutParallelism, PoolSizePerShard and MoveBatchSize must be positive.");
+        }
+
+        if (MoveDrainTimeout <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException("MoveDrainTimeout must be positive.");
         }
     }
 
