@@ -99,6 +99,8 @@ public sealed class TenantShardsOptions
         }
     }
 
+    internal bool OwnsStore => _store is null;
+
     internal IShardMapStore BuildStore() =>
         _store ?? new EfShardMapStore(_catalogConnectionString!, ProviderConfiguration!);
 }

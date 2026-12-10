@@ -63,4 +63,95 @@ public sealed class ServiceCollectionExtensionsTests
         var ex = await Assert.ThrowsAsync<ShardRoutingException>(() => migrator.EnsureCreatedAllAsync());
         Assert.Contains("shard0", ex.Message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void TwoContextsKeepTheirOwnStoreAndShardKey()
+    {
+        var storeA = new InMemoryShardMapStore();
+        var storeB = new InMemoryShardMapStore();
+        var services = new ServiceCollection();
+        services.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .UseStore(storeA)
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        services.AddTenantShards<BrokenDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .UseStore(storeB)
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        using var sp = services.BuildServiceProvider();
+
+        Assert.Same(storeA, sp.GetRequiredService<ShardedDbContextFactory<AppDb>>().Store);
+        Assert.Same(storeB, sp.GetRequiredService<ShardedDbContextFactory<BrokenDb>>().Store);
+    }
+
+    [Fact]
+    public void SingleContextStillResolvesNonGenericServices()
+    {
+        var store = new InMemoryShardMapStore();
+        var services = new ServiceCollection();
+        services.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .UseStore(store)
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        using var sp = services.BuildServiceProvider();
+
+        Assert.NotNull(sp.GetRequiredService<TenantShardsOptions>());
+        Assert.NotNull(sp.GetRequiredService<ShardKeyDescriptor>());
+        Assert.NotNull(sp.GetRequiredService<ReadOnlyTenantInterceptor>());
+        var resolved = sp.GetRequiredService<IShardMapStore>();
+        Assert.Same(store, resolved);
+        Assert.Same(resolved, sp.GetRequiredService<ShardedDbContextFactory<AppDb>>().Store);
+    }
+
+    [Fact]
+    public async Task LibraryBuiltStoreIsDisposedWithProvider()
+    {
+        var services = new ServiceCollection();
+        services.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .Catalog("Data Source=unused-catalog.db")
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        var sp = services.BuildServiceProvider();
+        var store = sp.GetRequiredService<IShardMapStore>();
+
+        sp.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => store.GetMapAsync());
+    }
+
+    [Fact]
+    public void UserSuppliedStoreIsNotDisposed()
+    {
+        var store = new DisposeRecordingStore();
+        var services = new ServiceCollection();
+        services.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .UseStore(store)
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        var sp = services.BuildServiceProvider();
+        _ = sp.GetRequiredService<IShardMapStore>();
+
+        sp.Dispose();
+
+        Assert.Equal(0, store.DisposeCount);
+    }
+
+    private sealed class DisposeRecordingStore : IShardMapStore, IDisposable
+    {
+        public int DisposeCount { get; private set; }
+
+        public Task<ShardMap> GetMapAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task AddShardAsync(ShardInfo shard, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task AssignTenantAsync(string tenantId, string shardName, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task SetTenantReadOnlyAsync(string tenantId, bool isReadOnly, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task ReassignTenantAsync(string tenantId, string expectedShard, string newShard, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<bool> RemoveTenantAsync(string tenantId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public void Dispose() => DisposeCount++;
+    }
 }
