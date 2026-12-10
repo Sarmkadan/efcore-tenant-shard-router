@@ -1,0 +1,33 @@
+## .NET build output
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## IDE
+.vs/
+.vscode/
+.idea/
+*.swp
+
+## Test / coverage
+TestResults/
+coverage/
+*.trx
+*.coverage
+
+## NuGet
+*.nupkg
+*.snupkg
+packages/
+
+## OS
+.DS_Store
+Thumbs.db
+
+BenchmarkDotNet.Artifacts/
+.aider*

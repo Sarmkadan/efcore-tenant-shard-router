@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/efcore-tenant-shard-router/">
+    <Project Path="src/efcore-tenant-shard-router/EfCoreTenantShardRouter.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/efcore-tenant-shard-router.Tests/">
+    <Project Path="tests/efcore-tenant-shard-router.Tests/EfCoreTenantShardRouter.Tests.csproj" />
+  </Folder>
+</Solution>
