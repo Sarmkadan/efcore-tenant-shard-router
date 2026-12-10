@@ -40,6 +40,42 @@ public sealed class ShardMapTests
     }
 
     [Fact]
+    public void ShardInfoToStringRedactsConnectionString()
+    {
+        var shard = new ShardInfo("eu-1", "Server=db;User Id=app;Password=hunter2");
+
+        var text = shard.ToString();
+        Assert.Contains("eu-1", text);
+        Assert.Contains("***", text);
+        Assert.DoesNotContain("hunter2", text);
+        Assert.DoesNotContain("Server=db", text);
+
+        var interpolated = $"{shard}";
+        Assert.DoesNotContain("hunter2", interpolated);
+        Assert.DoesNotContain("Server=db", interpolated);
+
+        var map = new ShardMap(1, [shard], []);
+        var joined = string.Join(",", map.Shards);
+        Assert.Contains("eu-1", joined);
+        Assert.Contains("***", joined);
+        Assert.DoesNotContain("hunter2", joined);
+        Assert.DoesNotContain("Server=db", joined);
+    }
+
+    [Fact]
+    public void ShardInfoEqualityAndWithStillUseConnectionString()
+    {
+        var a = new ShardInfo("eu-1", "cs-1");
+        var b = new ShardInfo("eu-1", "cs-2");
+        Assert.NotEqual(a, b);
+        Assert.Equal(new ShardInfo("eu-1", "cs-1"), a);
+
+        var changed = a with { ConnectionString = "x" };
+        Assert.Equal("x", changed.ConnectionString);
+        Assert.Equal("eu-1", changed.Name);
+    }
+
+    [Fact]
     public void ShardKeyMustBeDirectPropertyAccess()
     {
         Assert.Throws<ArgumentException>(() => ShardKeyDescriptor.Create<Customer>(c => c.Name + "x"));

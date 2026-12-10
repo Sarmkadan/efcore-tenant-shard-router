@@ -3,7 +3,15 @@ namespace EfCoreTenantShardRouter;
 /// <summary>
 /// A physical database that can host tenants.
 /// </summary>
-public sealed record ShardInfo(string Name, string ConnectionString);
+public sealed record ShardInfo(string Name, string ConnectionString)
+{
+    // Keeps the connection string (which may contain a password) out of ToString() and logs.
+    private bool PrintMembers(System.Text.StringBuilder builder)
+    {
+        builder.Append("Name = ").Append(Name).Append(", ConnectionString = ***");
+        return true;
+    }
+}
 
 /// <summary>
 /// The placement of a single tenant on a shard.

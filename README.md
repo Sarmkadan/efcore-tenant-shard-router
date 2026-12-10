@@ -89,6 +89,10 @@ The tests use several SQLite files as shards and run offline in a few seconds.
 
 Out of scope: cross-shard transactions and distributed queries beyond fan-out.
 
+## Security
+
+Connection strings are stored in plain text in the catalog table `shard_map_shards`, so restrict read access to that database. `ShardInfo.ToString()` redacts the connection string (it prints `***`), so logging or interpolating a shard does not leak credentials.
+
 ## License
 
 MIT - see [LICENSE](LICENSE).
