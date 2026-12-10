@@ -33,6 +33,7 @@ public sealed class InMemoryShardMapStore : IShardMapStore
     public Task AssignTenantAsync(string tenantId, string shardName, CancellationToken cancellationToken = default)
     {
         ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
+        ShardMapValidation.ValidateId(shardName, nameof(shardName));
         lock (_gate)
         {
             RequireShard(shardName);
@@ -50,6 +51,7 @@ public sealed class InMemoryShardMapStore : IShardMapStore
 
     public Task SetTenantReadOnlyAsync(string tenantId, bool isReadOnly, CancellationToken cancellationToken = default)
     {
+        ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
         lock (_gate)
         {
             var current = RequireTenant(tenantId);
@@ -62,6 +64,9 @@ public sealed class InMemoryShardMapStore : IShardMapStore
 
     public Task ReassignTenantAsync(string tenantId, string expectedShard, string newShard, CancellationToken cancellationToken = default)
     {
+        ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
+        ShardMapValidation.ValidateId(expectedShard, nameof(expectedShard));
+        ShardMapValidation.ValidateId(newShard, nameof(newShard));
         lock (_gate)
         {
             var current = RequireTenant(tenantId);
@@ -81,6 +86,7 @@ public sealed class InMemoryShardMapStore : IShardMapStore
 
     public Task<bool> RemoveTenantAsync(string tenantId, CancellationToken cancellationToken = default)
     {
+        ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
         lock (_gate)
         {
             var removed = _tenants.Remove(tenantId);
@@ -114,6 +120,30 @@ internal static class ShardMapValidation
         ArgumentException.ThrowIfNullOrWhiteSpace(shard.ConnectionString, nameof(shard));
     }
 
-    public static void ValidateId(string value, string paramName) =>
+    /// <summary>Longest tenant id or shard name the catalog schema can store.</summary>
+    public const int MaxIdLength = 128;
+
+    // Messages never echo the value: ids may contain control characters or secrets-by-accident, and the
+    // value would otherwise end up in exception text and logs.
+    public static void ValidateId(string value, string paramName)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(value, paramName);
+        if (value.Length > MaxIdLength)
+        {
+            throw new ArgumentException($"Identifier must be at most {MaxIdLength} characters long.", paramName);
+        }
+
+        if (char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[^1]))
+        {
+            throw new ArgumentException("Identifier must not start or end with white space.", paramName);
+        }
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (char.IsControl(value[i]))
+            {
+                throw new ArgumentException($"Identifier must not contain control characters (found one at index {i}).", paramName);
+            }
+        }
+    }
 }

@@ -95,6 +95,59 @@ public abstract class ShardMapStoreContractTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => Store.AddShardAsync(new ShardInfo(" ", "x")));
         await Assert.ThrowsAsync<ArgumentException>(() => Store.AddShardAsync(new ShardInfo("a", "")));
     }
+
+    public static TheoryData<string?> InvalidIds => new()
+    {
+        null,
+        "",
+        "  ",
+        " acme",
+        "acme ",
+        "a\nb",
+        "a\0b",
+        new string('x', 129),
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidIds))]
+    public async Task InvalidIdsAreRejectedEverywhere(string? id)
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        var before = (await Store.GetMapAsync()).Version;
+
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Store.AssignTenantAsync(id!, "a"));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Store.SetTenantReadOnlyAsync(id!, true));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Store.ReassignTenantAsync(id!, "a", "a"));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Store.RemoveTenantAsync(id!));
+        await Assert.ThrowsAnyAsync<ArgumentException>(() => Store.AddShardAsync(new ShardInfo(id!, "Data Source=x.db")));
+
+        Assert.Equal(before, (await Store.GetMapAsync()).Version);
+    }
+
+    [Fact]
+    public async Task MaxLengthIdIsAccepted()
+    {
+        var shard = new string('s', 128);
+        var tenant = new string('t', 128);
+        await Store.AddShardAsync(new ShardInfo(shard, "Data Source=a.db"));
+        await Store.AssignTenantAsync(tenant, shard);
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(shard, map.GetShard(shard).Name);
+        Assert.Equal(shard, map.GetShardForTenant(tenant).Name);
+    }
+
+    [Fact]
+    public async Task UnicodeIdsAreAccepted()
+    {
+        await Store.AddShardAsync(new ShardInfo("テナント-1", "Data Source=a.db"));
+        await Store.AssignTenantAsync("o'brien", "テナント-1");
+        await Store.AssignTenantAsync("テナント-1", "テナント-1");
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal("テナント-1", map.GetShardForTenant("o'brien").Name);
+        Assert.Equal("テナント-1", map.GetShardForTenant("テナント-1").Name);
+    }
 }
 
 public sealed class InMemoryShardMapStoreTests : ShardMapStoreContractTests

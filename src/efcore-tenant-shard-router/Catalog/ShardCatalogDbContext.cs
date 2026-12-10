@@ -19,7 +19,7 @@ public sealed class ShardCatalogDbContext(DbContextOptions<ShardCatalogDbContext
         {
             b.ToTable("shard_map_shards");
             b.HasKey(s => s.Name);
-            b.Property(s => s.Name).HasMaxLength(128);
+            b.Property(s => s.Name).HasMaxLength(ShardMapValidation.MaxIdLength);
             b.Property(s => s.ConnectionString).IsRequired();
         });
 
@@ -27,8 +27,8 @@ public sealed class ShardCatalogDbContext(DbContextOptions<ShardCatalogDbContext
         {
             b.ToTable("shard_map_tenants");
             b.HasKey(t => t.TenantId);
-            b.Property(t => t.TenantId).HasMaxLength(128);
-            b.Property(t => t.ShardName).HasMaxLength(128).IsRequired();
+            b.Property(t => t.TenantId).HasMaxLength(ShardMapValidation.MaxIdLength);
+            b.Property(t => t.ShardName).HasMaxLength(ShardMapValidation.MaxIdLength).IsRequired();
             b.HasIndex(t => t.ShardName);
             b.HasOne<ShardRecord>().WithMany().HasForeignKey(t => t.ShardName).OnDelete(DeleteBehavior.Restrict);
         });

@@ -182,6 +182,7 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
     public Task AssignTenantAsync(string tenantId, string shardName, CancellationToken cancellationToken = default)
     {
         ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
+        ShardMapValidation.ValidateId(shardName, nameof(shardName));
         return MutateAsync(async (db, version) =>
         {
             await RequireShardAsync(db, shardName, cancellationToken).ConfigureAwait(false);
@@ -194,16 +195,23 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
         }, cancellationToken);
     }
 
-    public Task SetTenantReadOnlyAsync(string tenantId, bool isReadOnly, CancellationToken cancellationToken = default) =>
-        MutateAsync(async (db, version) =>
+    public Task SetTenantReadOnlyAsync(string tenantId, bool isReadOnly, CancellationToken cancellationToken = default)
+    {
+        ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
+        return MutateAsync(async (db, version) =>
         {
             var tenant = await RequireTenantAsync(db, tenantId, cancellationToken).ConfigureAwait(false);
             tenant.IsReadOnly = isReadOnly;
             tenant.Version = version;
         }, cancellationToken);
+    }
 
-    public Task ReassignTenantAsync(string tenantId, string expectedShard, string newShard, CancellationToken cancellationToken = default) =>
-        MutateAsync(async (db, version) =>
+    public Task ReassignTenantAsync(string tenantId, string expectedShard, string newShard, CancellationToken cancellationToken = default)
+    {
+        ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
+        ShardMapValidation.ValidateId(expectedShard, nameof(expectedShard));
+        ShardMapValidation.ValidateId(newShard, nameof(newShard));
+        return MutateAsync(async (db, version) =>
         {
             var tenant = await RequireTenantAsync(db, tenantId, cancellationToken).ConfigureAwait(false);
             await RequireShardAsync(db, newShard, cancellationToken).ConfigureAwait(false);
@@ -216,9 +224,11 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
             tenant.ShardName = newShard;
             tenant.Version = version;
         }, cancellationToken);
+    }
 
     public async Task<bool> RemoveTenantAsync(string tenantId, CancellationToken cancellationToken = default)
     {
+        ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
         var removed = false;
         await MutateAsync(async (db, _) =>
         {
