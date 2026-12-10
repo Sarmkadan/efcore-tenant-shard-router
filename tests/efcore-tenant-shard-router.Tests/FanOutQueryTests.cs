@@ -31,6 +31,75 @@ public sealed class FanOutQueryTests
     }
 
     [Fact]
+    public async Task CollectTreatsNullListAsEmpty()
+    {
+        using var env = await ShardEnvironment.CreateAsync();
+        await env.SeedTenantAsync("t1", "shard1");
+        await env.SeedTenantAsync("t2", "shard2");
+        await env.SeedTenantAsync("t3", "shard3");
+
+        var names = await env.FanOut.CollectAsync<string>(async (db, ct) =>
+            db.Database.GetConnectionString()!.Contains("shard2", StringComparison.Ordinal)
+                ? null!
+                : await db.Customers.Select(c => c.Name).ToListAsync(ct));
+
+        Assert.Equal(
+            ["t1-customer-0", "t1-customer-1", "t3-customer-0", "t3-customer-1"],
+            names.Order());
+    }
+
+    [Fact]
+    public async Task CollectFailureNamesShardNextToItsError()
+    {
+        using var env = await ShardEnvironment.CreateAsync();
+        var boom = new InvalidOperationException("boom-2");
+        var slow = new TimeoutException("slow-3");
+
+        var ex = await Assert.ThrowsAsync<AggregateException>(() => env.FanOut.CollectAsync<int>((db, ct) =>
+        {
+            var connection = db.Database.GetConnectionString()!;
+            if (connection.Contains("shard2", StringComparison.Ordinal))
+            {
+                throw boom;
+            }
+
+            if (connection.Contains("shard3", StringComparison.Ordinal))
+            {
+                throw slow;
+            }
+
+            return Task.FromResult(new List<int> { 1 });
+        }));
+
+        Assert.Equal(2, ex.InnerExceptions.Count);
+        Assert.Same(boom, ex.InnerExceptions[0]);
+        Assert.Same(slow, ex.InnerExceptions[1]);
+        Assert.Equal("shard2", boom.Data["ShardName"]);
+        Assert.Equal("shard3", slow.Data["ShardName"]);
+        Assert.Contains("2 of 3", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("shard2 (InvalidOperationException: boom-2)", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("shard3 (TimeoutException: slow-3)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CollectWithNoShardsReturnsEmpty()
+    {
+        using var env = await ShardEnvironment.CreateAsync(shardCount: 0);
+
+        var rows = await env.FanOut.CollectAsync((db, ct) => db.Customers.Select(c => c.Name).ToListAsync(ct));
+
+        Assert.Empty(rows);
+    }
+
+    [Fact]
+    public async Task CollectRejectsNullQuery()
+    {
+        using var env = await ShardEnvironment.CreateAsync(shardCount: 1);
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() => env.FanOut.CollectAsync<int>(null!));
+    }
+
+    [Fact]
     public async Task ParallelismIsBounded()
     {
         using var env = await ShardEnvironment.CreateAsync(shardCount: 6);

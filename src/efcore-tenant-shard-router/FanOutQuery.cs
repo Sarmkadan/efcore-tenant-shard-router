@@ -52,21 +52,54 @@ public sealed class FanOutQuery<TContext>(ShardedDbContextFactory<TContext> fact
         return results;
     }
 
-    /// <summary>Runs a query on all shards and concatenates the rows; throws if any shard failed.</summary>
+    /// <summary>
+    /// Runs a query on all shards and concatenates the rows. A null list from a shard counts as no rows.
+    /// Throws an <see cref="AggregateException"/> if any shard failed; each inner exception carries its shard
+    /// name in <c>Data["ShardName"]</c>.
+    /// </summary>
     public async Task<IReadOnlyList<T>> CollectAsync<T>(
         Func<TContext, CancellationToken, Task<List<T>>> query,
         int? maxParallelism = null,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(query);
         var results = await RunAsync(query, maxParallelism, cancellationToken).ConfigureAwait(false);
         var failures = results.Where(r => !r.Succeeded).ToList();
         if (failures.Count > 0)
         {
+            var inner = new List<Exception>(failures.Count);
+            var parts = new List<string>(failures.Count);
+            foreach (var failure in failures)
+            {
+                var error = failure.Error!;
+                TagShard(error, failure.ShardName);
+                inner.Add(error);
+
+                var message = error.Message.Length > MaxInnerMessageLength
+                    ? error.Message[..MaxInnerMessageLength]
+                    : error.Message;
+                parts.Add($"{failure.ShardName} ({error.GetType().Name}: {message})");
+            }
+
             throw new AggregateException(
-                "Fan-out query failed on shard(s): " + string.Join(", ", failures.Select(f => f.ShardName)),
-                failures.Select(f => f.Error!));
+                $"Fan-out query failed on {failures.Count} of {results.Count} shard(s): " + string.Join("; ", parts),
+                inner);
         }
 
-        return results.SelectMany(r => r.Value!).ToList();
+        return results.SelectMany(r => r.Value ?? []).ToList();
+    }
+
+    private const int MaxInnerMessageLength = 200;
+
+    private static void TagShard(Exception error, string shardName)
+    {
+        try
+        {
+            error.Data["ShardName"] = shardName;
+        }
+        catch (NotSupportedException)
+        {
+            // Exception.Data is read-only for some exception instances; the shard is then only in the outer message.
+        }
     }
 }
