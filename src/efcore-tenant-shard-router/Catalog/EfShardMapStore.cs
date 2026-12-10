@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 
 namespace EfCoreTenantShardRouter.Catalog;
@@ -8,9 +9,25 @@ namespace EfCoreTenantShardRouter.Catalog;
 /// </summary>
 public sealed class EfShardMapStore : IShardMapStore, IDisposable
 {
+    private static readonly string[] TransientMessageMarkers =
+    [
+        "database is locked",
+        "database table is locked",
+        "deadlock",
+        "could not serialize",
+        "serialization failure",
+    ];
+
     private readonly DbContextOptions<ShardCatalogDbContext> _options;
     private readonly SemaphoreSlim _initGate = new(1, 1);
     private volatile bool _initialized;
+
+    /// <summary>
+    /// Retry policy for mutations that hit a transient conflict. Each attempt runs the whole mutation again in a
+    /// fresh context. Semantic failures such as <see cref="UnknownShardException"/> are never retried.
+    /// Defaults to <see cref="ShardMapRetryPolicy()"/>; must not be null.
+    /// </summary>
+    public ShardMapRetryPolicy RetryPolicy { get; init => field = value ?? throw new ArgumentNullException(nameof(value)); } = new();
 
     public EfShardMapStore(DbContextOptions<ShardCatalogDbContext> options)
     {
@@ -141,10 +158,10 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
         await MutateAsync(async (db, _) =>
         {
             var tenant = await db.Tenants.FindAsync([tenantId], cancellationToken).ConfigureAwait(false);
+            removed = tenant is not null;
             if (tenant is not null)
             {
                 db.Tenants.Remove(tenant);
-                removed = true;
             }
         }, cancellationToken).ConfigureAwait(false);
         return removed;
@@ -152,23 +169,58 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
 
     private async Task MutateAsync(Func<ShardCatalogDbContext, long, Task> change, CancellationToken cancellationToken)
     {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await MutateOnceAsync(change, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (IsTransient(ex))
+            {
+                if (attempt >= RetryPolicy.MaxAttempts)
+                {
+                    throw new ShardMapConcurrencyException(
+                        $"The shard map was modified concurrently; gave up after {attempt} attempts, retry the operation. " + ex.Message);
+                }
+
+                await Task.Delay(RetryPolicy.DelayBefore(attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task MutateOnceAsync(Func<ShardCatalogDbContext, long, Task> change, CancellationToken cancellationToken)
+    {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var db = new ShardCatalogDbContext(_options);
         await using var tx = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var versionRow = await db.Versions.SingleAsync(v => v.Id == 1, cancellationToken).ConfigureAwait(false);
         versionRow.Version++;
         await change(db, versionRow.Version).ConfigureAwait(false);
-        try
-        {
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateConcurrencyException ex)
-        {
-            throw new ShardMapConcurrencyException("The shard map was modified concurrently; retry the operation. " + ex.Message);
-        }
-
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    private static bool IsTransient(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is DbUpdateConcurrencyException)
+            {
+                return true;
+            }
+
+            if (current is DbException dbException && (dbException.IsTransient || HasTransientMarker(dbException.Message)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasTransientMarker(string message) =>
+        TransientMessageMarkers.Any(marker => message.Contains(marker, StringComparison.OrdinalIgnoreCase));
 
     private static async Task RequireShardAsync(ShardCatalogDbContext db, string shardName, CancellationToken ct)
     {
