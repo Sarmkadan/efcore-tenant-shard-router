@@ -203,6 +203,65 @@ public sealed class TenantMoveJobTests
     }
 
     [Fact]
+    public async Task FenceIsLiftedEvenWhenTargetCleanupFails()
+    {
+        using var env = await ShardEnvironment.CreateAsync();
+        await env.SeedTenantAsync("acme", "shard1");
+        var phases = new List<TenantMovePhase>();
+        var progress = new SyncProgress(p =>
+        {
+            phases.Add(p.Phase);
+            if (p.Phase == TenantMovePhase.Switching)
+            {
+                // Make the target cleanup fail: the copied rows cannot be deleted from shard2.
+                using (var shard2 = new SqliteConnection(ShardEnvironment.FileConnection(env.Directory, "shard2")))
+                {
+                    shard2.Open();
+                    using var create = shard2.CreateCommand();
+                    create.CommandText = "CREATE TRIGGER block_delete BEFORE DELETE ON \"OrderLines\" BEGIN SELECT RAISE(ABORT, 'no delete'); END;";
+                    create.ExecuteNonQuery();
+                }
+
+                // Simulate a concurrent operator reassigning the tenant just before the flip.
+                env.Store.ReassignTenantAsync("acme", "shard1", "shard3").GetAwaiter().GetResult();
+            }
+        });
+
+        var ex = await Assert.ThrowsAsync<TenantMoveException>(() => env.Mover.MoveAsync("acme", "shard2", progress));
+
+        Assert.Contains("rollback was incomplete", ex.Message, StringComparison.Ordinal);
+        var aggregate = Assert.IsType<AggregateException>(ex.InnerException);
+        Assert.Contains(aggregate.InnerExceptions, e => e is ShardMapConcurrencyException);
+        Assert.Contains(aggregate.InnerExceptions, e => e is SqliteException);
+        Assert.False((await env.Store.GetMapAsync()).IsTenantReadOnly("acme"));
+        Assert.DoesNotContain(TenantMovePhase.RolledBack, phases);
+    }
+
+    [Fact]
+    public async Task SuccessfulRollbackBehaviourIsUnchanged()
+    {
+        using var env = await ShardEnvironment.CreateAsync();
+        await env.SeedTenantAsync("acme", "shard1");
+        var phases = new List<TenantMovePhase>();
+        var progress = new SyncProgress(p =>
+        {
+            phases.Add(p.Phase);
+            if (p.Phase == TenantMovePhase.Switching)
+            {
+                env.Store.ReassignTenantAsync("acme", "shard1", "shard3").GetAwaiter().GetResult();
+            }
+        });
+
+        // The original exception is rethrown as is, not wrapped, when the rollback completes.
+        await Assert.ThrowsAsync<ShardMapConcurrencyException>(() => env.Mover.MoveAsync("acme", "shard2", progress));
+
+        Assert.Equal(TenantMovePhase.RolledBack, phases[^1]);
+        Assert.Equal(0, await env.CountRowsAsync("shard2", "acme"));
+        Assert.Equal(18, await env.CountRowsAsync("shard1", "acme"));
+        Assert.False((await env.Store.GetMapAsync()).IsTenantReadOnly("acme"));
+    }
+
+    [Fact]
     public async Task InvalidMoveRequestsAreRejected()
     {
         using var env = await ShardEnvironment.CreateAsync();

@@ -178,7 +178,14 @@ public sealed class TenantMoveJob<TContext>
         }
         catch (Exception ex)
         {
-            await RollBackAsync(tenantId, tables, targetConn, copiedAnything, wasReadOnly).ConfigureAwait(false);
+            var rollbackError = await RollBackAsync(tenantId, tables, targetConn, copiedAnything, wasReadOnly).ConfigureAwait(false);
+            if (rollbackError is not null)
+            {
+                throw new TenantMoveException(
+                    $"Moving tenant '{tenantId}' to shard '{target.Name}' failed and the rollback was incomplete: rows of the tenant may remain on the target shard.",
+                    new AggregateException(ex, rollbackError));
+            }
+
             progress?.Report(new TenantMoveProgress(TenantMovePhase.RolledBack, null, 0, 0));
             if (ex is TenantMoveException or OperationCanceledException or ShardMapConcurrencyException)
             {
@@ -211,19 +218,43 @@ public sealed class TenantMoveJob<TContext>
         return new TenantMoveResult(tenantId, source.Name, target.Name, stats, cleanupError is null, cleanupError, watch.Elapsed);
     }
 
-    private async Task RollBackAsync(string tenantId, IReadOnlyList<TenantTable> tables, System.Data.Common.DbConnection targetConn, bool copied, bool wasReadOnly)
+    // Both steps always run, so a failing target cleanup cannot leave the tenant fenced. Failures are returned, not thrown,
+    // so the caller can report them alongside the original error.
+    private async Task<Exception?> RollBackAsync(string tenantId, IReadOnlyList<TenantTable> tables, System.Data.Common.DbConnection targetConn, bool copied, bool wasReadOnly)
     {
-        if (copied && TenantRowCopier.IsOpen(targetConn))
+        var errors = new List<Exception>(2);
+        try
         {
-            await using var tx = await targetConn.BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
-            foreach (var table in tables.Reverse())
+            if (copied && TenantRowCopier.IsOpen(targetConn))
             {
-                await TenantRowCopier.DeleteAsync(targetConn, tx, table, tenantId, CancellationToken.None).ConfigureAwait(false);
-            }
+                await using var tx = await targetConn.BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+                foreach (var table in tables.Reverse())
+                {
+                    await TenantRowCopier.DeleteAsync(targetConn, tx, table, tenantId, CancellationToken.None).ConfigureAwait(false);
+                }
 
-            await tx.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                await tx.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            errors.Add(ex);
         }
 
-        await _factory.Store.SetTenantReadOnlyAsync(tenantId, wasReadOnly, CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await _factory.Store.SetTenantReadOnlyAsync(tenantId, wasReadOnly, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            errors.Add(ex);
+        }
+
+        return errors.Count switch
+        {
+            0 => null,
+            1 => errors[0],
+            _ => new AggregateException(errors),
+        };
     }
 }
