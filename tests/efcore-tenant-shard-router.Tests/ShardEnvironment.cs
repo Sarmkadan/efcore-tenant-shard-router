@@ -37,7 +37,11 @@ public sealed class ShardEnvironment : IDisposable
 
     public static string FileConnection(string dir, string name) => $"Data Source={Path.Combine(dir, name + ".db")}";
 
-    public static async Task<ShardEnvironment> CreateAsync(int shardCount = 3, bool efCatalog = false, Action<TenantShardsOptions>? extra = null)
+    public static async Task<ShardEnvironment> CreateAsync(
+        int shardCount = 3,
+        bool efCatalog = false,
+        Action<TenantShardsOptions>? extra = null,
+        Func<IShardMapStore, IShardMapStore>? wrapStore = null)
     {
         var dir = NewDirectory();
         var services = new ServiceCollection();
@@ -50,7 +54,8 @@ public sealed class ShardEnvironment : IDisposable
             }
             else
             {
-                o.UseStore(new InMemoryShardMapStore());
+                IShardMapStore store = new InMemoryShardMapStore();
+                o.UseStore(wrapStore is null ? store : wrapStore(store));
             }
 
             extra?.Invoke(o);

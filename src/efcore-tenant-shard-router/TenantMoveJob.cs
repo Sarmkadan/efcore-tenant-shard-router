@@ -121,6 +121,8 @@ public sealed class TenantMoveJob<TContext>
 
         var stats = new List<TableMoveStats>();
         var copiedAnything = false;
+        var flipAttempted = false;
+        Exception? committedAfterError = null;
         try
         {
             if (!await _factory.Interceptor.WaitForDrainAsync(tenantId, DrainTimeout, ct).ConfigureAwait(false))
@@ -174,40 +176,53 @@ public sealed class TenantMoveJob<TContext>
             }
 
             progress?.Report(new TenantMoveProgress(TenantMovePhase.Switching, null, done, total));
+            flipAttempted = true;
             await store.ReassignTenantAsync(tenantId, source.Name, target.Name, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            var rollbackError = await RollBackAsync(tenantId, tables, targetConn, copiedAnything, wasReadOnly).ConfigureAwait(false);
-            if (rollbackError is not null)
+            // The flip may have committed even though the call failed (e.g. the commit acknowledgement was lost).
+            // Rolling back then would delete the only complete copy while the map routes to the target.
+            if (flipAttempted && await IsTenantOnShardAsync(tenantId, target.Name).ConfigureAwait(false))
             {
-                throw new TenantMoveException(
-                    $"Moving tenant '{tenantId}' to shard '{target.Name}' failed and the rollback was incomplete: rows of the tenant may remain on the target shard.",
-                    new AggregateException(ex, rollbackError));
+                committedAfterError = ex;
             }
-
-            progress?.Report(new TenantMoveProgress(TenantMovePhase.RolledBack, null, 0, 0));
-            if (ex is TenantMoveException or OperationCanceledException or ShardMapConcurrencyException)
+            else
             {
-                throw;
-            }
+                var rollbackError = await RollBackAsync(tenantId, tables, targetConn, copiedAnything, wasReadOnly).ConfigureAwait(false);
+                if (rollbackError is not null)
+                {
+                    throw new TenantMoveException(
+                        $"Moving tenant '{tenantId}' to shard '{target.Name}' failed and the rollback was incomplete: rows of the tenant may remain on the target shard.",
+                        new AggregateException(ex, rollbackError));
+                }
 
-            throw new TenantMoveException($"Moving tenant '{tenantId}' to shard '{target.Name}' failed and was rolled back.", ex);
+                progress?.Report(new TenantMoveProgress(TenantMovePhase.RolledBack, null, 0, 0));
+                if (ex is TenantMoveException or OperationCanceledException or ShardMapConcurrencyException)
+                {
+                    throw;
+                }
+
+                throw new TenantMoveException($"Moving tenant '{tenantId}' to shard '{target.Name}' failed and was rolled back.", ex);
+            }
         }
 
         await store.SetTenantReadOnlyAsync(tenantId, wasReadOnly, CancellationToken.None).ConfigureAwait(false);
+
+        // A cancelled caller must not leave the source rows behind once the flip has committed.
+        var cleanupToken = committedAfterError is OperationCanceledException ? CancellationToken.None : ct;
 
         progress?.Report(new TenantMoveProgress(TenantMovePhase.CleaningUp, null, stats.Sum(s => s.Rows), stats.Sum(s => s.Rows)));
         Exception? cleanupError = null;
         try
         {
-            await using var tx = await sourceConn.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using var tx = await sourceConn.BeginTransactionAsync(cleanupToken).ConfigureAwait(false);
             foreach (var table in tables.Reverse())
             {
-                await TenantRowCopier.DeleteAsync(sourceConn, tx, table, tenantId, ct).ConfigureAwait(false);
+                await TenantRowCopier.DeleteAsync(sourceConn, tx, table, tenantId, cleanupToken).ConfigureAwait(false);
             }
 
-            await tx.CommitAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(cleanupToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -216,6 +231,20 @@ public sealed class TenantMoveJob<TContext>
 
         progress?.Report(new TenantMoveProgress(TenantMovePhase.Completed, null, stats.Sum(s => s.Rows), stats.Sum(s => s.Rows)));
         return new TenantMoveResult(tenantId, source.Name, target.Name, stats, cleanupError is null, cleanupError, watch.Elapsed);
+    }
+
+    // Best effort: a failed read counts as "not committed", so the caller falls back to rolling back.
+    private async Task<bool> IsTenantOnShardAsync(string tenantId, string shardName)
+    {
+        try
+        {
+            var map = await _factory.Store.GetMapAsync(CancellationToken.None).ConfigureAwait(false);
+            return map.TryGetAssignment(tenantId, out var assignment) && assignment.ShardName == shardName;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     // Both steps always run, so a failing target cleanup cannot leave the tenant fenced. Failures are returned, not thrown,
