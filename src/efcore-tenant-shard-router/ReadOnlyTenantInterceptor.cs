@@ -22,7 +22,8 @@ public sealed class ReadOnlyTenantInterceptor(IShardMapStore store, ShardKeyDesc
             BeginTrackedSave(eventData.Context!, tenants);
             try
             {
-                var map = store.GetMapAsync().GetAwaiter().GetResult();
+                // Run on the thread pool so a store continuation cannot be posted to a blocked caller's SynchronizationContext.
+                var map = Task.Run(() => store.GetMapAsync()).GetAwaiter().GetResult();
                 Check(map, tenants);
             }
             catch
