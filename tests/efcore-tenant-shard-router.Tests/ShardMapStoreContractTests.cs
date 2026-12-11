@@ -220,6 +220,190 @@ public abstract class ShardMapStoreContractTests : IDisposable
         Assert.Equal("テナント-1", map.GetShardForTenant("o'brien").Name);
         Assert.Equal("テナント-1", map.GetShardForTenant("テナント-1").Name);
     }
+
+    [Fact]
+    public async Task ReassignUnknownTenantThrowsTenantNotAssigned()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+
+        await Assert.ThrowsAsync<TenantNotAssignedException>(() => Store.ReassignTenantAsync("ghost", "a", "b"));
+    }
+
+    [Fact]
+    public async Task ReassignToUnknownShardThrowsAndKeepsAssignment()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AssignTenantAsync("t1", "a");
+
+        await Assert.ThrowsAsync<UnknownShardException>(() => Store.ReassignTenantAsync("t1", "a", "missing"));
+
+        Assert.Equal("a", (await Store.GetMapAsync()).GetShardForTenant("t1").Name);
+    }
+
+    [Fact]
+    public async Task FailedCompareAndSwapKeepsAssignmentAndReadOnlyFlag()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        await Store.AddShardAsync(new ShardInfo("c", "Data Source=c.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        await Store.SetTenantReadOnlyAsync("t1", true);
+
+        var ex = await Assert.ThrowsAsync<ShardMapConcurrencyException>(() => Store.ReassignTenantAsync("t1", "b", "c"));
+        Assert.Contains("on shard 'a'", ex.Message);
+        Assert.Contains("expected 'b'", ex.Message);
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal("a", map.GetShardForTenant("t1").Name);
+        Assert.True(map.IsTenantReadOnly("t1"));
+    }
+
+    [Fact]
+    public async Task SnapshotIsNotAffectedByLaterChanges()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        var m1 = await Store.GetMapAsync();
+        var version = m1.Version;
+
+        await Store.AssignTenantAsync("t2", "b");
+        await Store.SetTenantReadOnlyAsync("t1", true);
+
+        Assert.False(m1.TryGetAssignment("t2", out _));
+        Assert.False(m1.IsTenantReadOnly("t1"));
+        Assert.Equal(version, m1.Version);
+    }
+
+    [Fact]
+    public async Task AssignmentVersionTracksOnlyItsOwnTenant()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        Assert.True((await Store.GetMapAsync()).TryGetAssignment("t1", out var first));
+        var a1 = first.Version;
+
+        await Store.AssignTenantAsync("t2", "a");
+        await Store.SetTenantReadOnlyAsync("t2", true);
+
+        var map = await Store.GetMapAsync();
+        Assert.True(map.TryGetAssignment("t1", out var t1));
+        Assert.Equal(a1, t1.Version);
+        Assert.True(map.TryGetAssignment("t2", out var t2));
+        Assert.Equal(map.Version, t2.Version);
+        Assert.True(a1 < map.Version);
+    }
+
+    [Fact]
+    public async Task ReassignUpdatesAssignmentVersion()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        await Store.AssignTenantAsync("t1", "a");
+
+        await Store.ReassignTenantAsync("t1", "a", "b");
+
+        var map = await Store.GetMapAsync();
+        Assert.True(map.TryGetAssignment("t1", out var t1));
+        Assert.Equal("b", t1.ShardName);
+        Assert.Equal(map.Version, t1.Version);
+    }
+
+    // NOTE: removing an unknown tenant is a no-op, but the stores differ on whether it bumps the map version;
+    // no contract test asserts on that, so it stays unpinned.
+    [Fact]
+    public async Task RemovedTenantCanBeAssignedAgain()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        await Store.SetTenantReadOnlyAsync("t1", true);
+
+        Assert.True(await Store.RemoveTenantAsync("t1"));
+        await Store.AssignTenantAsync("t1", "b");
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal("b", map.GetShardForTenant("t1").Name);
+        Assert.False(map.IsTenantReadOnly("t1"));
+    }
+
+    [Fact]
+    public async Task TenantIdsAreCaseSensitive()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        await Store.AssignTenantAsync("Acme", "a");
+        await Store.AssignTenantAsync("acme", "b");
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(2, map.Tenants.Count);
+        Assert.Equal("a", map.GetShardForTenant("Acme").Name);
+        Assert.Equal("b", map.GetShardForTenant("acme").Name);
+    }
+
+    [Fact]
+    public async Task TenantsOnShardIsSortedOrdinally()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        foreach (var tenant in new[] { "b", "a", "B", "10", "2" })
+        {
+            await Store.AssignTenantAsync(tenant, "a");
+        }
+
+        var map = await Store.GetMapAsync();
+        string[] expected = ["10", "2", "B", "a", "b"];
+        Assert.Equal(expected, map.TenantsOnShard("a"));
+        Assert.Empty(map.TenantsOnShard("missing"));
+    }
+
+    [Fact]
+    public async Task ManyTenantsRoundTrip()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        for (var i = 0; i < 1000; i++)
+        {
+            await Store.AssignTenantAsync($"t{i:D4}", i % 2 == 0 ? "a" : "b");
+        }
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(1000, map.Tenants.Count);
+        Assert.Equal(500, map.TenantsOnShard("a").Count);
+        Assert.Equal(500, map.TenantsOnShard("b").Count);
+    }
+
+    [Fact]
+    public async Task ReadOnlyFlagRoundTripsBothWays()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AssignTenantAsync("t1", "a");
+
+        await Store.SetTenantReadOnlyAsync("t1", true);
+        var fenced = await Store.GetMapAsync();
+        Assert.True(fenced.IsTenantReadOnly("t1"));
+
+        await Store.SetTenantReadOnlyAsync("t1", false);
+        var unfenced = await Store.GetMapAsync();
+        Assert.False(unfenced.IsTenantReadOnly("t1"));
+
+        await Store.SetTenantReadOnlyAsync("t1", true);
+        var refenced = await Store.GetMapAsync();
+        Assert.True(refenced.IsTenantReadOnly("t1"));
+
+        Assert.True(unfenced.Version > fenced.Version);
+        Assert.True(refenced.Version > unfenced.Version);
+    }
+
+    [Fact]
+    public async Task ConnectionStringIsStoredVerbatim()
+    {
+        const string connectionString = "Data Source=ü \"x\";Password='a;b'";
+        await Store.AddShardAsync(new ShardInfo("a", connectionString));
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(connectionString, map.GetShard("a").ConnectionString);
+    }
 }
 
 public sealed class InMemoryShardMapStoreTests : ShardMapStoreContractTests
