@@ -44,16 +44,22 @@ public sealed class TenantMoveJob<TContext>
     private readonly ShardedDbContextFactory<TContext> _factory;
     private readonly ShardKeyDescriptor _shardKey;
     private readonly int _batchSize;
+    private readonly bool _tenantColumnIsCaseSensitive;
     private readonly ConcurrentDictionary<string, byte> _inFlight = new(StringComparer.Ordinal);
 
     internal TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
-    public TenantMoveJob(ShardedDbContextFactory<TContext> factory, ShardKeyDescriptor shardKey, int batchSize = 500)
+    public TenantMoveJob(
+        ShardedDbContextFactory<TContext> factory,
+        ShardKeyDescriptor shardKey,
+        int batchSize = 500,
+        bool tenantColumnIsCaseSensitive = false)
     {
         _factory = factory ?? throw new ArgumentNullException(nameof(factory));
         _shardKey = shardKey ?? throw new ArgumentNullException(nameof(shardKey));
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
         _batchSize = batchSize;
+        _tenantColumnIsCaseSensitive = tenantColumnIsCaseSensitive;
     }
 
     public async Task<TenantMoveResult> MoveAsync(
@@ -90,6 +96,8 @@ public sealed class TenantMoveJob<TContext>
         {
             throw new TenantNotAssignedException(tenantId);
         }
+
+        EnsureNoCollidingTenantId(map, tenantId);
 
         var source = map.GetShard(assignment.ShardName);
         var target = map.GetShard(targetShardName);
@@ -231,6 +239,36 @@ public sealed class TenantMoveJob<TContext>
 
         progress?.Report(new TenantMoveProgress(TenantMovePhase.Completed, null, stats.Sum(s => s.Rows), stats.Sum(s => s.Rows)));
         return new TenantMoveResult(tenantId, source.Name, target.Name, stats, cleanupError is null, cleanupError, watch.Elapsed);
+    }
+
+    // The row predicates compare tenant ids with '=', which is case-insensitive under many collations and ignores trailing
+    // spaces on SQL Server. A variant that compares equal would make a move match, copy, count and delete the other tenant's rows.
+    private void EnsureNoCollidingTenantId(ShardMap map, string tenantId)
+    {
+        var movedKey = tenantId.TrimEnd(' ');
+        var comparison = _tenantColumnIsCaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        foreach (var other in map.Tenants)
+        {
+            if (other.TenantId == tenantId)
+            {
+                continue;
+            }
+
+            var otherKey = other.TenantId.TrimEnd(' ');
+            if (!string.Equals(otherKey, movedKey, comparison))
+            {
+                continue;
+            }
+
+            if (string.Equals(otherKey, movedKey, StringComparison.Ordinal))
+            {
+                throw new TenantMoveException(
+                    $"Tenant '{tenantId}' collides with tenant '{other.TenantId}': the ids differ only by trailing spaces, which SQL Server compares as equal. Moving it could affect the other tenant's rows.");
+            }
+
+            throw new TenantMoveException(
+                $"Tenant '{tenantId}' collides with tenant '{other.TenantId}' under case-insensitive comparison; moving it could affect the other tenant's rows. Set TenantShardsOptions.TenantColumnIsCaseSensitive = true if the tenant column uses a case-sensitive collation.");
+        }
     }
 
     // Best effort: a failed read counts as "not committed", so the caller falls back to rolling back.

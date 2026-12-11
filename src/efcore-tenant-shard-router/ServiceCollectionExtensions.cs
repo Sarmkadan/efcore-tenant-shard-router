@@ -48,7 +48,8 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(sp => new TenantMoveJob<TContext>(
             sp.GetRequiredService<ShardedDbContextFactory<TContext>>(),
             shardKey,
-            options.MoveBatchSize)
+            options.MoveBatchSize,
+            tenantColumnIsCaseSensitive: options.TenantColumnIsCaseSensitive)
         {
             DrainTimeout = options.MoveDrainTimeout,
         });

@@ -28,6 +28,13 @@ public sealed class TenantShardsOptions
     public int MoveBatchSize { get; set; } = 500;
 
     /// <summary>
+    /// Gets or sets whether the tenant column compares ids case-sensitively. Leave <c>false</c> unless the column uses a
+    /// case-sensitive collation: when <c>false</c>, a move is refused if another tenant's id differs only by letter case
+    /// or trailing spaces, because the row filters would match that tenant's rows too.
+    /// </summary>
+    public bool TenantColumnIsCaseSensitive { get; set; }
+
+    /// <summary>
     /// Gets or sets how long a tenant move waits, after fencing the tenant, for in-flight <c>SaveChanges</c> calls to finish.
     /// A move that times out rolls back, lifts the fence and throws <see cref="TenantMoveException"/>. Must be positive.
     /// </summary>
