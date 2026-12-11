@@ -114,13 +114,37 @@ public sealed class TenantMoveJob<TContext>
         var sourceConn = sourceDb.Database.GetDbConnection();
         var targetConn = targetDb.Database.GetDbConnection();
 
-        foreach (var table in tables)
+        // Probing before the fence means a shard whose schema is missing is reported here, with nothing changed yet.
+        try
         {
-            if (await TenantRowCopier.CountAsync(targetConn, table, tenantId, ct).ConfigureAwait(false) > 0)
+            if (tables.Count > 0)
             {
-                throw new TenantMoveException(
-                    $"Target shard '{target.Name}' already contains rows of tenant '{tenantId}' in table '{table.DisplayName}'.");
+                await TenantRowCopier.CountAsync(sourceConn, tables[0], tenantId, ct).ConfigureAwait(false);
             }
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException)
+        {
+            throw new TenantMoveException(
+                $"Source shard '{source.Name}' is not ready: table '{tables[0].DisplayName}' could not be queried ({ex.GetType().Name}). Run ShardMigrator.MigrateAllAsync/EnsureCreatedAllAsync on the shard first.", ex);
+        }
+
+        TenantTable? probedTable = null;
+        try
+        {
+            foreach (var table in tables)
+            {
+                probedTable = table;
+                if (await TenantRowCopier.CountAsync(targetConn, table, tenantId, ct).ConfigureAwait(false) > 0)
+                {
+                    throw new TenantMoveException(
+                        $"Target shard '{target.Name}' already contains rows of tenant '{tenantId}' in table '{table.DisplayName}'.");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException)
+        {
+            throw new TenantMoveException(
+                $"Target shard '{target.Name}' is not ready: table '{probedTable!.DisplayName}' could not be queried ({ex.GetType().Name}). Run ShardMigrator.MigrateAllAsync/EnsureCreatedAllAsync on the shard first.", ex);
         }
 
         progress?.Report(new TenantMoveProgress(TenantMovePhase.Fencing, null, 0, 0));
