@@ -70,7 +70,7 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
 
             await using var db = new ShardCatalogDbContext(_options);
             await CreateCatalogAsync(db, cancellationToken).ConfigureAwait(false);
-            await SeedVersionAsync(db, cancellationToken).ConfigureAwait(false);
+            await SeedVersionAsync(db, _options, cancellationToken).ConfigureAwait(false);
 
             _initialized = true;
         }
@@ -109,9 +109,9 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
         }
     }
 
-    private static async Task SeedVersionAsync(ShardCatalogDbContext db, CancellationToken ct)
+    private static async Task SeedVersionAsync(ShardCatalogDbContext db, DbContextOptions<ShardCatalogDbContext> options, CancellationToken ct)
     {
-        if (await db.Versions.AnyAsync(ct).ConfigureAwait(false))
+        if (await db.Versions.AnyAsync(v => v.Id == 1, ct).ConfigureAwait(false))
         {
             return;
         }
@@ -123,9 +123,11 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
         }
         catch (DbUpdateException)
         {
-            // Another instance seeded the row first; the primary key conflict is expected in that case.
+            // Another instance inserted the seed row after our check; the primary key conflict is expected then.
+            // Re-check in a fresh context so the failed insert's tracked state cannot affect the answer.
             db.ChangeTracker.Clear();
-            if (!await db.Versions.AnyAsync(ct).ConfigureAwait(false))
+            await using var check = new ShardCatalogDbContext(options);
+            if (!await check.Versions.AnyAsync(v => v.Id == 1, ct).ConfigureAwait(false))
             {
                 throw;
             }
