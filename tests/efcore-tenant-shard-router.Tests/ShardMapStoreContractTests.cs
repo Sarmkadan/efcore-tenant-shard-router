@@ -90,6 +90,78 @@ public abstract class ShardMapStoreContractTests : IDisposable
     }
 
     [Fact]
+    public async Task RemovingMissingTenantDoesNotBumpVersion()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        var before = await Store.GetMapAsync();
+
+        Assert.False(await Store.RemoveTenantAsync("ghost"));
+
+        Assert.Equal(before.Version, (await Store.GetMapAsync()).Version);
+    }
+
+    [Fact]
+    public async Task ReAddingShardWithSameConnectionStringDoesNotBumpVersion()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        var before = (await Store.GetMapAsync()).Version;
+
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+
+        Assert.Equal(before, (await Store.GetMapAsync()).Version);
+    }
+
+    [Fact]
+    public async Task ReAddingShardWithNewConnectionStringBumpsOnce()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        var before = (await Store.GetMapAsync()).Version;
+
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a2.db"));
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(before + 1, map.Version);
+        Assert.Equal("Data Source=a2.db", map.GetShard("a").ConnectionString);
+    }
+
+    [Fact]
+    public async Task SettingSameReadOnlyValueDoesNotBumpVersionOrTenantVersion()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        await Store.SetTenantReadOnlyAsync("t1", true);
+        var before = await Store.GetMapAsync();
+        var tenantVersion = before.Tenants.Single(t => t.TenantId == "t1").Version;
+
+        await Store.SetTenantReadOnlyAsync("t1", true);
+        await Store.SetTenantReadOnlyAsync("t1", true);
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(before.Version, map.Version);
+        Assert.Equal(tenantVersion, map.Tenants.Single(t => t.TenantId == "t1").Version);
+        Assert.True(map.IsTenantReadOnly("t1"));
+    }
+
+    [Fact]
+    public async Task ReassignToSameShardIsNoOp()
+    {
+        await Store.AddShardAsync(new ShardInfo("a", "Data Source=a.db"));
+        await Store.AddShardAsync(new ShardInfo("b", "Data Source=b.db"));
+        await Store.AssignTenantAsync("t1", "a");
+        var before = await Store.GetMapAsync();
+        var tenantVersion = before.Tenants.Single(t => t.TenantId == "t1").Version;
+
+        await Store.ReassignTenantAsync("t1", "a", "a");
+
+        var map = await Store.GetMapAsync();
+        Assert.Equal(before.Version, map.Version);
+        Assert.Equal(tenantVersion, map.Tenants.Single(t => t.TenantId == "t1").Version);
+        Assert.Equal("a", map.GetShardForTenant("t1").Name);
+        await Assert.ThrowsAsync<ShardMapConcurrencyException>(() => Store.ReassignTenantAsync("t1", "b", "b"));
+    }
+
+    [Fact]
     public async Task InvalidShardIsRejected()
     {
         await Assert.ThrowsAsync<ArgumentException>(() => Store.AddShardAsync(new ShardInfo(" ", "x")));

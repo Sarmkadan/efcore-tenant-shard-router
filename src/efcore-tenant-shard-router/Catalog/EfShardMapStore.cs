@@ -171,11 +171,16 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
             if (existing is null)
             {
                 db.Shards.Add(new ShardRecord { Name = shard.Name, ConnectionString = shard.ConnectionString });
+                return true;
             }
-            else
+
+            if (string.Equals(existing.ConnectionString, shard.ConnectionString, StringComparison.Ordinal))
             {
-                existing.ConnectionString = shard.ConnectionString;
+                return false;
             }
+
+            existing.ConnectionString = shard.ConnectionString;
+            return true;
         }, cancellationToken);
     }
 
@@ -192,6 +197,7 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
             }
 
             db.Tenants.Add(new TenantAssignmentRecord { TenantId = tenantId, ShardName = shardName, Version = version });
+            return true;
         }, cancellationToken);
     }
 
@@ -201,8 +207,14 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
         return MutateAsync(async (db, version) =>
         {
             var tenant = await RequireTenantAsync(db, tenantId, cancellationToken).ConfigureAwait(false);
+            if (tenant.IsReadOnly == isReadOnly)
+            {
+                return false;
+            }
+
             tenant.IsReadOnly = isReadOnly;
             tenant.Version = version;
+            return true;
         }, cancellationToken);
     }
 
@@ -221,35 +233,44 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
                     $"Tenant '{tenantId}' is on shard '{tenant.ShardName}', expected '{expectedShard}'.");
             }
 
+            if (tenant.ShardName == newShard)
+            {
+                return false;
+            }
+
             tenant.ShardName = newShard;
             tenant.Version = version;
+            return true;
         }, cancellationToken);
     }
 
-    public async Task<bool> RemoveTenantAsync(string tenantId, CancellationToken cancellationToken = default)
+    public Task<bool> RemoveTenantAsync(string tenantId, CancellationToken cancellationToken = default)
     {
         ShardMapValidation.ValidateId(tenantId, nameof(tenantId));
-        var removed = false;
-        await MutateAsync(async (db, _) =>
+        return MutateAsync(async (db, _) =>
         {
             var tenant = await db.Tenants.FindAsync([tenantId], cancellationToken).ConfigureAwait(false);
-            removed = tenant is not null;
-            if (tenant is not null)
+            if (tenant is null)
             {
-                db.Tenants.Remove(tenant);
+                return false;
             }
-        }, cancellationToken).ConfigureAwait(false);
-        return removed;
+
+            db.Tenants.Remove(tenant);
+            return true;
+        }, cancellationToken);
     }
 
-    private async Task MutateAsync(Func<ShardCatalogDbContext, long, Task> change, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs <paramref name="change"/> in a transaction that bumps the map version. Returns false, with nothing
+    /// committed and the version unchanged, when the change reports it modified nothing.
+    /// </summary>
+    private async Task<bool> MutateAsync(Func<ShardCatalogDbContext, long, Task<bool>> change, CancellationToken cancellationToken)
     {
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                await MutateOnceAsync(change, cancellationToken).ConfigureAwait(false);
-                return;
+                return await MutateOnceAsync(change, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (IsTransient(ex))
             {
@@ -264,16 +285,23 @@ public sealed class EfShardMapStore : IShardMapStore, IDisposable
         }
     }
 
-    private async Task MutateOnceAsync(Func<ShardCatalogDbContext, long, Task> change, CancellationToken cancellationToken)
+    private async Task<bool> MutateOnceAsync(Func<ShardCatalogDbContext, long, Task<bool>> change, CancellationToken cancellationToken)
     {
         await EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
         await using var db = new ShardCatalogDbContext(_options);
         await using var tx = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var versionRow = await db.Versions.SingleAsync(v => v.Id == 1, cancellationToken).ConfigureAwait(false);
-        versionRow.Version++;
-        await change(db, versionRow.Version).ConfigureAwait(false);
+        var nextVersion = versionRow.Version + 1;
+        if (!await change(db, nextVersion).ConfigureAwait(false))
+        {
+            // Disposing the uncommitted transaction rolls it back; the version stays where it was.
+            return false;
+        }
+
+        versionRow.Version = nextVersion;
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     private static bool IsTransient(Exception exception)

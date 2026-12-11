@@ -23,6 +23,12 @@ public sealed class InMemoryShardMapStore : IShardMapStore
         ShardMapValidation.ValidateShard(shard);
         lock (_gate)
         {
+            if (_shards.TryGetValue(shard.Name, out var existing) &&
+                string.Equals(existing.ConnectionString, shard.ConnectionString, StringComparison.Ordinal))
+            {
+                return Task.CompletedTask;
+            }
+
             _shards[shard.Name] = shard;
             _version++;
         }
@@ -55,6 +61,11 @@ public sealed class InMemoryShardMapStore : IShardMapStore
         lock (_gate)
         {
             var current = RequireTenant(tenantId);
+            if (current.IsReadOnly == isReadOnly)
+            {
+                return Task.CompletedTask;
+            }
+
             _version++;
             _tenants[tenantId] = current with { IsReadOnly = isReadOnly, Version = _version };
         }
@@ -75,6 +86,11 @@ public sealed class InMemoryShardMapStore : IShardMapStore
             {
                 throw new ShardMapConcurrencyException(
                     $"Tenant '{tenantId}' is on shard '{current.ShardName}', expected '{expectedShard}'.");
+            }
+
+            if (current.ShardName == newShard)
+            {
+                return Task.CompletedTask;
             }
 
             _version++;
