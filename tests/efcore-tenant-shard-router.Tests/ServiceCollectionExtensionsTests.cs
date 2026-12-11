@@ -136,6 +136,168 @@ public sealed class ServiceCollectionExtensionsTests
         Assert.Equal(0, store.DisposeCount);
     }
 
+    [Theory]
+    [InlineData(0, 128, 500)]
+    [InlineData(4, 0, 500)]
+    [InlineData(4, 128, -1)]
+    public void NonPositiveNumericOptionsFailFast(int fanOutParallelism, int poolSizePerShard, int moveBatchSize)
+    {
+        var services = new ServiceCollection();
+        var ex = Assert.Throws<InvalidOperationException>(() => services.AddTenantShards<AppDb>(o =>
+        {
+            o.UseProvider((b, cs) => b.UseSqlite(cs)).UseStore(new InMemoryShardMapStore()).ShardKey<ITenantOwned>(e => e.TenantId);
+            o.FanOutParallelism = fanOutParallelism;
+            o.PoolSizePerShard = poolSizePerShard;
+            o.MoveBatchSize = moveBatchSize;
+        }));
+        Assert.Equal("FanOutParallelism, PoolSizePerShard and MoveBatchSize must be positive.", ex.Message);
+    }
+
+    [Fact]
+    public void LastStoreChoiceWins()
+    {
+        var explicitStore = new InMemoryShardMapStore();
+        var catalogThenStore = new ServiceCollection();
+        catalogThenStore.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .Catalog("Data Source=unused-catalog.db")
+            .UseStore(explicitStore)
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        using (var sp = catalogThenStore.BuildServiceProvider())
+        {
+            Assert.Same(explicitStore, sp.GetRequiredService<IShardMapStore>());
+        }
+
+        var storeThenCatalog = new ServiceCollection();
+        storeThenCatalog.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .UseStore(new InMemoryShardMapStore())
+            .Catalog("Data Source=unused-catalog.db")
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        using var sp2 = storeThenCatalog.BuildServiceProvider();
+        Assert.IsType<EfShardMapStore>(sp2.GetRequiredService<IShardMapStore>());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void CatalogRejectsBlankConnectionString(string? connectionString)
+    {
+        var options = new TenantShardsOptions();
+
+        Assert.ThrowsAny<ArgumentException>(() => options.Catalog(connectionString!));
+    }
+
+    [Fact]
+    public void UseStoreRejectsNull()
+    {
+        var options = new TenantShardsOptions();
+
+        Assert.Throws<ArgumentNullException>(() => options.UseStore(null!));
+    }
+
+    [Fact]
+    public void ServicesAreSingletons()
+    {
+        var services = new ServiceCollection();
+        services.AddTenantShards<AppDb>(o => o
+            .UseProvider((b, cs) => b.UseSqlite(cs))
+            .UseStore(new InMemoryShardMapStore())
+            .ShardKey<ITenantOwned>(e => e.TenantId));
+        using var sp = services.BuildServiceProvider();
+
+        Assert.Same(sp.GetRequiredService<TenantShardsOptions>(), sp.GetRequiredService<TenantShardsOptions>());
+        Assert.Same(sp.GetRequiredService<IShardMapStore>(), sp.GetRequiredService<IShardMapStore>());
+        Assert.Same(sp.GetRequiredService<ShardKeyDescriptor>(), sp.GetRequiredService<ShardKeyDescriptor>());
+        Assert.Same(sp.GetRequiredService<ReadOnlyTenantInterceptor>(), sp.GetRequiredService<ReadOnlyTenantInterceptor>());
+        Assert.Same(sp.GetRequiredService<ShardedDbContextFactory<AppDb>>(), sp.GetRequiredService<ShardedDbContextFactory<AppDb>>());
+        Assert.Same(sp.GetRequiredService<TenantMoveJob<AppDb>>(), sp.GetRequiredService<TenantMoveJob<AppDb>>());
+        Assert.Same(sp.GetRequiredService<FanOutQuery<AppDb>>(), sp.GetRequiredService<FanOutQuery<AppDb>>());
+        Assert.Same(sp.GetRequiredService<ShardMigrator<AppDb>>(), sp.GetRequiredService<ShardMigrator<AppDb>>());
+    }
+
+    [Fact]
+    public async Task OptionValuesFlowToServices()
+    {
+        using var env = await ShardEnvironment.CreateAsync(extra: o => o.MoveBatchSize = 7);
+        // 2 customers, 6 orders and 12 order lines. Each table is copied in batches of 7 rows, so OrderLines reports a
+        // mid-table batch at 7 rows (15 overall, after the 8 rows of the earlier tables) and the final count at 12 (20 overall).
+        await env.SeedTenantAsync("acme", "shard1", customers: 2, ordersPerCustomer: 3, linesPerOrder: 2);
+        var progress = new ProgressCollector();
+
+        await env.Mover.MoveAsync("acme", "shard2", progress);
+
+        var lineReports = progress.Items
+            .Where(p => p.Phase == TenantMovePhase.Copying && p.Table == "OrderLines")
+            .Select(p => p.RowsCopied)
+            .ToList();
+        Assert.Equal([15, 20], lineReports);
+    }
+
+    [Fact]
+    public async Task FanOutParallelismDefaultIsUsed()
+    {
+        using var env = await ShardEnvironment.CreateAsync(shardCount: 4, extra: o => o.FanOutParallelism = 1);
+        var gate = new object();
+        var current = 0;
+        var peak = 0;
+
+        await env.FanOut.RunAsync(async (_, ct) =>
+        {
+            lock (gate)
+            {
+                current++;
+                peak = Math.Max(peak, current);
+            }
+
+            try
+            {
+                await Task.Delay(20, ct);
+                return 0;
+            }
+            finally
+            {
+                lock (gate)
+                {
+                    current--;
+                }
+            }
+        });
+
+        Assert.Equal(1, peak);
+    }
+
+    [Fact]
+    public async Task ConfigureContextAppliesToCatalogFreeStore()
+    {
+        var configured = 0;
+        // The shard's options are built once and cached, and the migrator in CreateAsync builds them, so the callback
+        // has already run for shard1 by the time the environment is returned.
+        using var env = await ShardEnvironment.CreateAsync(
+            shardCount: 1,
+            extra: o => o.ConfigureContext(_ => Interlocked.Increment(ref configured)));
+
+        Assert.True(Volatile.Read(ref configured) > 0);
+        await using (var db = await env.Factory.CreateForShardAsync("shard1"))
+        {
+            Assert.NotNull(db);
+        }
+    }
+
+    private sealed class ProgressCollector : IProgress<TenantMoveProgress>
+    {
+        public List<TenantMoveProgress> Items { get; } = [];
+
+        public void Report(TenantMoveProgress value)
+        {
+            lock (Items)
+            {
+                Items.Add(value);
+            }
+        }
+    }
+
     private sealed class DisposeRecordingStore : IShardMapStore, IDisposable
     {
         public int DisposeCount { get; private set; }
