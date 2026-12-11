@@ -81,6 +81,32 @@ dotnet test
 
 The tests use several SQLite files as shards and run offline in a few seconds.
 
+### Provider matrix tests
+
+`ProviderMatrixTests` runs the move, fence, fan-out and migrator behaviour against real SQL Server and PostgreSQL servers. They are opt-in: each provider runs only when its environment variable holds a server connection string **without a database**. Without the variable the case is reported as skipped, so `dotnet test` stays offline.
+
+| Variable | Example connection string |
+|----------|---------------------------|
+| `TENANT_SHARDS_SQLSERVER` | `Server=127.0.0.1,14331;User Id=sa;Password=<password>;TrustServerCertificate=True` |
+| `TENANT_SHARDS_POSTGRES` | `Host=127.0.0.1;Port=15432;Username=postgres;Password=<password>` |
+
+Start throwaway servers, bound to localhost only, with one command each. Stop them with Ctrl+C; `--rm` removes the container.
+
+```bash
+docker run --rm -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD='<password>' -p 127.0.0.1:14331:1433 mcr.microsoft.com/mssql/server:2022-latest
+docker run --rm -e POSTGRES_PASSWORD='<password>' -p 127.0.0.1:15432:5432 postgres:17
+```
+
+Then run the matrix with whichever servers you have:
+
+```bash
+TENANT_SHARDS_SQLSERVER='Server=127.0.0.1,14331;User Id=sa;Password=<password>;TrustServerCertificate=True' \
+TENANT_SHARDS_POSTGRES='Host=127.0.0.1;Port=15432;Username=postgres;Password=<password>' \
+dotnet test tests/efcore-tenant-shard-router.Tests --filter "FullyQualifiedName~ProviderMatrixTests"
+```
+
+Each test creates three databases named `shardtest_<guid>_1..3` and drops them afterwards. Known gap: the SQL Server cases of `MoveRoundTripPreservesAllRows`, `ChecksumsMatchAfterMove` and `FenceBlocksWritesDuringMove` are skipped. The mover binds `varbinary` columns through an nvarchar parameter there, so a move with a non-null `byte[]` value fails on SQL Server. The TODO in `ProviderMatrixTests.cs` describes the cause.
+
 ## Roadmap
 
 - v0.1 (this release): shard map with versioning, EF and in-memory stores, sharded pooled factory, online tenant moves with verification, read-only fence, fan-out queries, sequential migrate-all.
