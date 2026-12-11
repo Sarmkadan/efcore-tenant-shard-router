@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 
@@ -48,6 +49,10 @@ public sealed class TenantMoveJob<TContext>
     private readonly ConcurrentDictionary<string, byte> _inFlight = new(StringComparer.Ordinal);
 
     internal TimeSpan DrainTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    // Test hook: runs on the target connection after the copy transaction commits and before verification.
+    // An exception thrown here is handled like a verification failure and rolls the move back.
+    internal Func<DbConnection, Task>? AfterCopy { get; init; }
 
     public TenantMoveJob(
         ShardedDbContextFactory<TContext> factory,
@@ -185,6 +190,11 @@ public sealed class TenantMoveJob<TContext>
 
                 await tx.CommitAsync(ct).ConfigureAwait(false);
                 copiedAnything = true;
+            }
+
+            if (AfterCopy is not null)
+            {
+                await AfterCopy(targetConn).ConfigureAwait(false);
             }
 
             progress?.Report(new TenantMoveProgress(TenantMovePhase.Verifying, null, done, total));

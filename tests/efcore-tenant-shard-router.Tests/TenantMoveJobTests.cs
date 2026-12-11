@@ -378,6 +378,54 @@ public sealed class TenantMoveJobTests
         Assert.Equal(2, await env.CountRowsAsync("shard1", "acme"));
     }
 
+    [Fact]
+    public async Task TargetValueChangedAfterCopyFailsChecksumAndRollsBack()
+    {
+        using var env = await ShardEnvironment.CreateAsync();
+        await env.SeedTenantAsync("acme", "shard1");
+        var job = JobWithAfterCopy(env, async target =>
+        {
+            await using var cmd = target.CreateCommand();
+            cmd.CommandText = "UPDATE \"Customers\" SET \"Name\" = 'tampered' WHERE rowid = (SELECT MIN(rowid) FROM \"Customers\" WHERE \"TenantId\" = 'acme')";
+            await cmd.ExecuteNonQueryAsync();
+        });
+
+        var ex = await Assert.ThrowsAsync<TenantMoveException>(() => job.MoveAsync("acme", "shard2"));
+
+        Assert.Contains("Checksum mismatch in 'Customers'", ex.Message, StringComparison.Ordinal);
+        await AssertMoveRolledBackAsync(env);
+    }
+
+    [Fact]
+    public async Task TargetRowDeletedAfterCopyFailsRowCountAndRollsBack()
+    {
+        using var env = await ShardEnvironment.CreateAsync();
+        await env.SeedTenantAsync("acme", "shard1");
+        var job = JobWithAfterCopy(env, async target =>
+        {
+            await using var cmd = target.CreateCommand();
+            cmd.CommandText = "DELETE FROM \"OrderLines\" WHERE rowid = (SELECT MIN(rowid) FROM \"OrderLines\" WHERE \"TenantId\" = 'acme')";
+            await cmd.ExecuteNonQueryAsync();
+        });
+
+        var ex = await Assert.ThrowsAsync<TenantMoveException>(() => job.MoveAsync("acme", "shard2"));
+
+        Assert.Contains("Row count mismatch in 'OrderLines'", ex.Message, StringComparison.Ordinal);
+        await AssertMoveRolledBackAsync(env);
+    }
+
+    private static TenantMoveJob<AppDb> JobWithAfterCopy(ShardEnvironment env, Func<DbConnection, Task> afterCopy) =>
+        new(env.Factory, ShardKeyDescriptor.Create<ITenantOwned>(e => e.TenantId)) { AfterCopy = afterCopy };
+
+    private static async Task AssertMoveRolledBackAsync(ShardEnvironment env)
+    {
+        Assert.Equal(0, await env.CountRowsAsync("shard2", "acme"));
+        Assert.Equal(18, await env.CountRowsAsync("shard1", "acme"));
+        var map = await env.Store.GetMapAsync();
+        Assert.Equal("shard1", map.GetShardForTenant("acme").Name);
+        Assert.False(map.IsTenantReadOnly("acme"));
+    }
+
     private static async Task WaitUntilFencedAsync(ShardEnvironment env, string tenantId)
     {
         for (var attempt = 0; attempt < 10_000; attempt++)
