@@ -31,8 +31,42 @@ public sealed class ShardMap
         ArgumentNullException.ThrowIfNull(shards);
         ArgumentNullException.ThrowIfNull(tenants);
         Version = version;
-        _shards = shards.ToDictionary(s => s.Name, StringComparer.Ordinal);
-        _tenants = tenants.ToDictionary(t => t.TenantId, StringComparer.Ordinal);
+
+        _shards = new Dictionary<string, ShardInfo>(StringComparer.Ordinal);
+        foreach (var shard in shards)
+        {
+            if (shard is null)
+            {
+                throw new ArgumentException("The shards sequence contains a null element.", nameof(shards));
+            }
+
+            if (!_shards.TryAdd(shard.Name, shard))
+            {
+                throw new ArgumentException($"Duplicate shard name '{shard.Name}'.", nameof(shards));
+            }
+        }
+
+        _tenants = new Dictionary<string, TenantAssignment>(StringComparer.Ordinal);
+        foreach (var tenant in tenants)
+        {
+            if (tenant is null)
+            {
+                throw new ArgumentException("The tenants sequence contains a null element.", nameof(tenants));
+            }
+
+            if (!_tenants.TryAdd(tenant.TenantId, tenant))
+            {
+                throw new ArgumentException($"Duplicate tenant id '{tenant.TenantId}'.", nameof(tenants));
+            }
+        }
+
+        foreach (var tenant in _tenants.Values)
+        {
+            if (!_shards.ContainsKey(tenant.ShardName))
+            {
+                throw new ArgumentException($"Tenant '{tenant.TenantId}' references unknown shard '{tenant.ShardName}'.", nameof(tenants));
+            }
+        }
     }
 
     /// <summary>Gets the map version; it increases on every change.</summary>

@@ -23,10 +23,63 @@ public sealed class ShardMapTests
     }
 
     [Fact]
-    public void AssignmentToMissingShardThrows()
+    public void DuplicateShardNameIsRejectedWithName()
     {
-        var map = new ShardMap(1, [], [new TenantAssignment("t1", "gone", false, 1)]);
-        Assert.Throws<UnknownShardException>(() => map.GetShardForTenant("t1"));
+        var ex = Assert.Throws<ArgumentException>(() => new ShardMap(1, [new ShardInfo("eu-1", "cs-1"), new ShardInfo("eu-1", "cs-2")], []));
+        Assert.Equal("shards", ex.ParamName);
+        Assert.Contains("eu-1", ex.Message);
+    }
+
+    [Fact]
+    public void DuplicateTenantIdIsRejectedWithId()
+    {
+        var ex = Assert.Throws<ArgumentException>(() => new ShardMap(
+            1,
+            [new ShardInfo("a", "cs-a")],
+            [new TenantAssignment("acme", "a", false, 1), new TenantAssignment("acme", "a", true, 2)]));
+        Assert.Equal("tenants", ex.ParamName);
+        Assert.Contains("acme", ex.Message);
+    }
+
+    [Fact]
+    public void TenantOnUnknownShardIsRejectedAtConstruction()
+    {
+        var ex = Assert.Throws<ArgumentException>(() => new ShardMap(
+            1,
+            [new ShardInfo("eu-1", "cs-1")],
+            [new TenantAssignment("acme", "eu-9", false, 1)]));
+        Assert.Equal("tenants", ex.ParamName);
+        Assert.Contains("acme", ex.Message);
+        Assert.Contains("eu-9", ex.Message);
+    }
+
+    [Fact]
+    public void NullElementIsRejected()
+    {
+        var shardEx = Assert.Throws<ArgumentException>(() => new ShardMap(1, [new ShardInfo("a", "cs-a"), null!], []));
+        Assert.Equal("shards", shardEx.ParamName);
+
+        var tenantEx = Assert.Throws<ArgumentException>(() => new ShardMap(1, [new ShardInfo("a", "cs-a")], [null!]));
+        Assert.Equal("tenants", tenantEx.ParamName);
+    }
+
+    [Fact]
+    public void ShardNamesAreCaseSensitive()
+    {
+        var map = new ShardMap(1, [new ShardInfo("EU-1", "cs-upper"), new ShardInfo("eu-1", "cs-lower")], []);
+        Assert.Equal(2, map.Shards.Count);
+        Assert.Equal("cs-upper", map.GetShard("EU-1").ConnectionString);
+        Assert.Equal("cs-lower", map.GetShard("eu-1").ConnectionString);
+    }
+
+    [Fact]
+    public void EmptyMapIsValid()
+    {
+        var map = new ShardMap(0, [], []);
+        Assert.Empty(map.Shards);
+        Assert.Empty(map.Tenants);
+        Assert.False(map.TryGetShard("any", out _));
+        Assert.False(map.TryGetAssignment("any", out _));
     }
 
     [Fact]
